@@ -73,9 +73,10 @@ Aegis-IDS supports multiple file formats for traffic analysis and model training
 - **Two-Stage Detection Pipeline:**
   - **Stage 1 (Anomaly Detection):** Continuous flow statistical scoring.
   - **Stage 2 (Threat Subtype Classification):** Rule-based engine determining specific attack types.
+- **Hybrid Decision Fusion:** The unsupervised ML ensemble score and the signature rule engine are fused into a single **transparent, explainable verdict** across three tiers — **Normal**, **Suspicious** (ML-only anomaly with no matching signature), and **Attack** (a signature match, boosted when the ML score agrees). Every alert records *which* source decided it (`ML`, `RULE`, or `ML+RULE`), so analysts can see the reasoning rather than a black-box score.
 - **Aggregate Volumetric Track:** Window-level multi-source aggregation (5-second sub-windows) targeting distributed IP spoofing campaigns that bypass single-flow detectors.
 - **Real-Time Live Capture & PCAP Ingestion:** Sniffs live traffic via Scapy/PyShark or ingests `.pcap` files and CSV logs.
-- **Modern SOC Dashboard:** React frontend powered by Vite featuring live traffic feeds, anomaly charts, campaign aggregations, flow exploration, and system logs.
+- **Modern SOC Dashboard:** React frontend powered by Vite featuring live traffic feeds, anomaly charts, campaign aggregations, flow exploration, and system logs. The live console shows **three-tier, colour-coded alerts** (attack / suspicious / normal) with severity badges, verdict-source chips, and a per-incident **fusion breakdown** (ML score vs. rule verdict).
 - **SecureAI Agent Layer:** GPT-4o / Ollama AI advisor for automated incident reports, CVE lookups, and MITRE ATT&CK tactic/technique mapping.
 
 ---
@@ -212,17 +213,31 @@ python research/explain_isolation_forest.py
 
 ## 🔍 Attack Classification Reference
 
-The Stage 2 Classifier ([ddos_classifier.py](file:///c:/Users/ADRIN/ADS/project/backend/ddos_classifier.py)) assigns detailed threat signatures to anomalous flows:
+The Stage 2 Classifier ([ddos_classifier.py](file:///c:/Users/ADRIN/ADS/project/backend/ddos_classifier.py)) assigns detailed threat signatures to anomalous flows.
+
+### Verdict Tiers (Hybrid Fusion)
+
+Each flow's final label comes from `fuse_ml_and_rule()`, which combines the unsupervised ML probability with the rule-engine signature into one of three tiers:
+
+| Tier | Meaning | How it is reached | Source tag |
+| :--- | :--- | :--- | :--- |
+| 🟢 **Normal** | Benign baseline | Neither the ML score nor any signature fires | `—` |
+| 🟡 **Suspicious** | Anomalous but unclassified | ML flags the flow above threshold but **no signature matches** (a very strong ML score, ≥ 0.9, escalates to Attack) | `ML` |
+| 🔴 **Attack** | Confirmed threat | A signature matches (high-precision); if the ML score also fires the two agree and the confidence is boosted | `RULE` / `ML+RULE` |
+
+> Signatures are trusted even when the ML head is quiet (rules are specific and high-precision), while an ML anomaly with no signature is surfaced as **Suspicious** for review rather than a false "attack" label — this separation is what keeps the live false-alarm rate low.
 
 ### Volumetric Attacks
 * **Volumetric Flood (Per-Flow):** Triggered when sustained flow packet rate exceeds **1,000 pkts/s** or byte rate exceeds **5 MB/s** without matching specific application protocol rules.
 * **Volumetric DDoS (Aggregate):** Triggered when a window-level aggregate detects $\ge 10$ distinct source IPs bombarding a single target host simultaneously.
 
-### Unknown Anomalies
-* **Unknown Anomaly:** Triggered when Stage 1 ML models flag a flow's statistical behavior as highly anomalous (low Isolation Forest score / high Autoencoder reconstruction error), but the traffic pattern does not match any static attack signature rule.
+### Unknown / Suspicious Anomalies
+* **Suspicious Anomaly (🟡 tier):** Stage 1 ML flags the flow above threshold but no signature matches. Reported for analyst review rather than labelled a confirmed attack.
+* **Unknown Anomaly (🔴 tier):** A *very strong* ML anomaly (score ≥ 0.9) with no matching signature — escalated from Suspicious to a confirmed (but unclassified) attack.
 
 ### Targeted DDoS & Intrusion Subtypes
 * **SYN Flood:** TCP traffic with $\ge 50\%$ SYN flags and minimal/no ACK replies (half-open connection flood).
+* **ACK Flood:** ACK-dominant TCP traffic ($\text{ack} \gg \text{syn}$, not half-open) with little to no return traffic — floods of bare ACKs aimed at exhausting stateful firewall / connection-tracking tables.
 * **UDP Flood:** Unidirectional high-rate UDP traffic ($>50\text{ pkts/s}$ or $>100$ packets with no response).
 * **ICMP Flood:** Sustained high-frequency ICMP ping floods ($>20\text{ pkts/s}$).
 * **Amplification Attack:** Abused UDP reflector services (DNS, NTP, SNMP, Memcached, SSDP) generating oversized responses ($>400\text{ bytes}$).
