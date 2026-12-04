@@ -1,0 +1,273 @@
+%% Aegis-IDS -- IEEE conference paper
+%% Compile: pdflatex aegis_hybrid_paper.tex  (run twice for references)
+%% Requires: IEEEtran.cls (texlive-publishers) + amsmath, graphicx
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{array}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\begin{document}
+
+\title{Aegis-IDS: An Explainable Hybrid Pipeline for\\
+Unsupervised Network Anomaly and DDoS Detection}
+
+\author{\IEEEauthorblockN{Aegis-IDS Research Group\thanks{Replace with author
+names and affiliation before submission.}}
+\IEEEauthorblockA{\textit{Department of Computer Science / Cybersecurity}\\
+\textit{Institution}\\
+Email: authors@example.edu}}
+
+\maketitle
+
+\begin{abstract}
+Signature-based network intrusion detection fails against zero-day and spoofed
+attacks, while purely unsupervised anomaly detectors suffer from high
+false-alarm rates and, critically, give analysts no reason \emph{why} a flow was
+flagged. We present \textbf{Aegis-IDS}, a fully unsupervised, explainable
+intrusion-detection pipeline that fuses three complementary detection tracks:
+(1) a calibrated Isolation Forest~$+$~Autoencoder ensemble that scores each flow
+without labels; (2) a transparent signature rule engine that classifies flagged
+flows into DDoS sub-types (SYN/ACK/UDP/ICMP/HTTP floods, amplification,
+Slowloris, brute force, port scan, exfiltration); and (3) a window-level
+aggregate detector that tracks source cardinality over 5\,s sub-windows to catch
+distributed, IP-spoofed floods that per-flow models miss. A hybrid-fusion stage
+combines the unsupervised probability with the rule verdict into a single,
+explainable three-tier decision---\emph{Normal}, \emph{Suspicious} (ML anomaly,
+no signature), and \emph{Attack} (signature confirmed, boosted on ML
+agreement)---recording which source drove every alert. On the CICDDoS2019
+benchmark the ensemble$+$rule engine attains \textbf{88.1\% accuracy, 99.6\%
+precision, 86.0\% recall}, with \textbf{99.7\% sub-type segregation accuracy}.
+On a live self-captured attack trace, hybrid fusion reaches \textbf{94.6\%
+balanced accuracy and 100\% attack recall}, versus 87.1\%/76.9\% for ML alone
+and 57.5\%/23.1\% for rules alone---showing that fusion recovers the recall each
+track loses in isolation while keeping decisions interpretable.
+\end{abstract}
+
+\begin{IEEEkeywords}
+intrusion detection, unsupervised anomaly detection, Isolation Forest,
+autoencoder, DDoS, explainability, decision fusion.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Network intrusion detection systems (NIDS) have historically relied on
+\emph{signatures}---curated patterns of known attacks. Signatures are precise
+but brittle: they cannot recognise zero-day exploits or novel botnet variants,
+and attackers routinely evade them with spoofing and fragmentation.
+\emph{Anomaly-based} detection models normal traffic and flags deviations, with
+no labelled attack data. In practice two obstacles limit adoption:
+(i)~unsupervised detectors on realistic traffic reach only $55$--$75\%$ recall
+while raising enough false positives to cause alert fatigue; and
+(ii)~\emph{opacity}---a bare anomaly score is not actionable in a Security
+Operations Center (SOC).
+
+A subtler failure appears when models validated on \emph{pre-processed benchmark
+flows} are deployed on \emph{live captures}. Distributed spoofed floods arrive as
+thousands of 1-packet flows; each flow alone looks benign, so a per-flow model
+that scored well on CICDDoS2019 can collapse to near-random balanced accuracy on
+the wire (\S\ref{sec:gap}).
+
+Aegis-IDS addresses all three problems. Our contributions are:
+\begin{itemize}
+\item A three-track unsupervised pipeline (ensemble ML, signature rules,
+window-level aggregation) in which each track covers the others' blind spots,
+with \textbf{no labels at inference}.
+\item An explainable hybrid-fusion decision merging the ML probability and rule
+verdict into a three-tier label, recording the deciding source
+(\texttt{ML}, \texttt{RULE}, \texttt{ML+RULE}), plus per-alert TreeSHAP
+attributions.
+\item An honest, reproducible evaluation on CICDDoS2019 and a live attack trace,
+with a controlled ML-only vs rule-only vs hybrid comparison and an analysis of
+the benchmark-to-live gap and of data-leakage pitfalls in prior work.
+\end{itemize}
+
+\section{Related Work and Background}
+\textbf{Isolation Forest}~\cite{iforest} isolates points by random recursive
+partitioning; anomalies isolate in fewer splits and receive shorter expected
+path lengths. \textbf{Autoencoders} learn to reconstruct normal traffic; high
+reconstruction error signals anomaly. The two heads make largely independent
+errors on flow data, motivating an ensemble. \textbf{Rule engines} (Snort,
+Suricata) classify with high precision but no generalisation. \textbf{Supervised
+hybrids} (e.g.\ iForest score into XGBoost) can score very highly on benchmarks,
+but such numbers are frequently inflated by temporal or flow-identity leakage; we
+treat them with caution (\S\ref{sec:leak}). \textbf{SHAP}~\cite{shap} attributes a
+model output to its inputs; we use TreeSHAP over the Isolation Forest for
+per-alert feature attributions.
+
+\section{System Architecture}
+Aegis-IDS ingests a live interface (Scapy/Npcap) or offline
+\texttt{.pcap}/\texttt{.csv}/\texttt{.parquet}, groups packets into bidirectional
+flows, extracts a compact feature vector, and routes each window through three
+tracks that converge in a fusion layer. Each flow is summarised by ten
+live-robust features: \texttt{flow\_byts\_s}, \texttt{flow\_pkts\_s},
+\texttt{fwd\_bytes}, \texttt{bwd\_bytes}, \texttt{total\_pkts}, \texttt{syn\_flag},
+\texttt{rst\_flag}, \texttt{fin\_flag}, \texttt{flow\_duration\_s},
+\texttt{pkt\_len\_mean}; a separate \texttt{ack\_flag} count feeds the rule
+engine. Skewed rate features are $\log 1p$-compressed and standardised.
+
+\section{Stage 1 --- Unsupervised Ensemble}
+For a scaled flow $x$, the Isolation Forest yields
+$s_{\mathrm{IF}}(x)=-\,\mathrm{score\_samples}(x)$ and the Autoencoder yields
+$s_{\mathrm{AE}}(x)=\lVert x-\hat{x}\rVert_2^2$. Each raw score is mapped to
+$[0,1]$ by a piecewise-linear ramp anchored on the \emph{training} distribution
+(labels place anchors only; inference is label-free):
+\begin{equation}
+c(s)=\mathrm{interp}\!\big(s;\,[\ell,m,h],\,[0.0,0.5,1.0]\big),
+\end{equation}
+with $\ell=$ median of normal scores, $m=$ 99th percentile of normal scores (so
+threshold $0.5\!\approx\!1\%$ benign false positives), and $h=$ median of attack
+scores. The heads are combined by a union,
+\begin{equation}
+p(x)=\max\!\big(c_{\mathrm{IF}}(s_{\mathrm{IF}}),\,
+c_{\mathrm{AE}}(s_{\mathrm{AE}})\big),
+\end{equation}
+which recovers attacks either head alone would miss.
+
+\section{Stage 2 --- Rule Engine and Hybrid Fusion}
+A transparent rule engine classifies a flagged flow from protocol, TCP-flag mix,
+rates, packet sizes, and directionality, returning
+\{\texttt{attack\_type, severity, confidence, evidence}\}. Sub-types include SYN
+Flood (SYN-dominant, half-open), a new \textbf{ACK Flood} ($\mathrm{ack}\!\gg\!
+\mathrm{syn}$, one-way, high volume), UDP/ICMP/HTTP floods, amplification,
+Slowloris, brute force, and exfiltration. A volume floor
+($\texttt{MIN\_FLOOD\_PKTS}=15$) guards rate rules against a duration-clamp
+artifact in which a 1-packet flow reports a spurious $\sim$10\,000\,pkt/s.
+
+\subsection{A three-tier verdict}
+The probability $p$ and rule verdict are fused by \texttt{fuse\_ml\_and\_rule()}:
+\begin{itemize}
+\item \textbf{Attack}: a signature matched at confidence $c_r\!\ge\!0.4$ (trusted
+even if ML is quiet); on agreement ($p\!\ge\!\tau$, default $\tau\!=\!0.5$) the
+score is boosted,
+$\mathrm{score}=\min(0.99,\ \max(p,c_r)+0.1\min(p,c_r))$.
+\item \textbf{Suspicious}: ML fires but no signature matches---surfaced for
+review, not labelled an attack; a strong anomaly ($p\!\ge\!0.9$) escalates to
+\emph{Attack (Unknown Anomaly)}.
+\item \textbf{Normal}: neither fires.
+\end{itemize}
+Every alert records the deciding source and a natural-language reason. A
+correctness fix was required to enable these rules: the extractor historically
+dropped the \texttt{ack} count, so every flow was seen with $\mathrm{ack}=0$---
+disabling the HTTP-flood rule and making SYN-flood's $\mathrm{ack}\!\le\!
+\mathrm{syn}/2$ test trivially true. Restoring \texttt{ack\_flag} (a rule-only
+feature; the ten ML features are unchanged) re-enables correct SYN/ACK/HTTP
+discrimination.
+
+\section{Stage 1b --- Window-Level Aggregate Detector}
+\label{sec:agg}
+Distributed spoofed floods defeat per-flow models because each spoofed source is
+a single 1-packet flow that looks benign. Over rolling 5\,s sub-windows,
+Aegis-IDS measures per-target source cardinality and volume and flags a
+\emph{Volumetric DDoS} when many distinct sources ($\ge\!10$) converge on one
+victim---detecting the attack at the window level even when the per-flow sub-type
+is only ``Unknown Anomaly,'' and surfacing the campaign in the live feed.
+
+\section{Evaluation}
+\subsection{Datasets}
+Training: a live Wireshark capture (5 pcapng, 3.28\,M packets $\rightarrow$
+39{,}568 flows) with Isolation Forest ($n_{\mathrm{est}}\!=\!100$,
+$\mathrm{contamination}\!=\!0.01$) and Autoencoder ($\mathrm{latent}\!=\!4$).
+Evaluation: CICDDoS2019 (306{,}201 test flows, 254{,}797 attack) and a live
+self-captured attack trace (87$\times$5\,s windows, 13 attack, 74 benign).
+
+\subsection{Benchmark results (CICDDoS2019)}
+\begin{table}[htbp]
+\caption{Stage 1 ensemble $+$ Stage 2 rules on CICDDoS2019 (306{,}201 flows).}
+\centering
+\begin{tabular}{l c}
+\hline
+Metric & Value \\
+\hline
+Accuracy & 88.07\% \\
+Precision & 99.63\% \\
+Recall & 85.97\% \\
+F1 & 92.30\% \\
+Sub-type segregation (among detected) & 99.67\% \\
+\hline
+\end{tabular}
+\label{tab:cic}
+\end{table}
+
+Recall is family-dependent: strong on TFTP (0.993), LDAP (0.994), SNMP (0.960),
+NTP (0.914); weak on MSSQL (0.404) and UDP/UDPLag/Syn ($\le\!0.12$), whose
+flow statistics---after the benchmark's column-stripping---resemble benign UDP.
+Precision is near-perfect: an Aegis-IDS alert is almost always right.
+
+\subsection{Hybrid fusion vs.\ its parts (live trace)}
+\begin{table}[htbp]
+\caption{ML-only vs rule-only vs hybrid on the live attack trace (87 windows).}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{l c c c c c}
+\hline
+Track & Bal.\ Acc. & Recall & Prec. & FPR & F1 \\
+\hline
+Rule only & 0.575 & 0.231 & 0.333 & 0.081 & 0.273 \\
+ML only & 0.871 & 0.769 & 0.833 & \textbf{0.027} & 0.800 \\
+\textbf{Hybrid} & \textbf{0.946} & \textbf{1.000} & 0.619 & 0.108 & 0.765 \\
+\hline
+\end{tabular}
+\label{tab:hybrid}
+\end{table}
+
+Rules alone miss 10 of 13 attack windows (spoofed floods evade per-flow
+signatures); ML alone misses 3; the hybrid misses \emph{none} (100\% recall) and
+attains the best balanced accuracy (0.946), with confusion counts
+TP$=$13, FP$=$8, TN$=$66, FN$=$0. The higher raw FPR (10.8\%) is mitigated in
+practice by routing ML-only, signature-less flags to the \emph{Suspicious} tier
+rather than paging as \emph{Attack}. All attack types (SYN, ACK, HTTP, UDP) were
+detected at 100\%, with 800--1100 mean source peers per window confirming the
+distributed nature.
+
+\subsection{Benchmark-to-live generalisation gap}
+\label{sec:gap}
+An earlier per-flow-only model scored 88.1\% on CICDDoS2019 but \textbf{49.7\%
+balanced accuracy} ($\approx$coin-flip) on live traffic, because spoofed 1-packet
+flows hide the volume signal. Adding the aggregate track (\S\ref{sec:agg}) lifts
+live performance to the 0.95-balanced-accuracy regime of Table~\ref{tab:hybrid}.
+The practical lesson: benchmark accuracy does not transfer to the wire unless the
+detector models cross-flow structure.
+
+\section{Discussion}
+\label{sec:leak}
+\textbf{Why fusion and tiers help.} Rules are precise but narrow; ML is broad but
+opaque and noisier. Trusting a rule hit, treating a lone ML anomaly as
+\emph{Suspicious}, and boosting on agreement captures each track's strength while
+making the noisy case visible without crying wolf. \textbf{On inflated prior
+results.} A previous draft reported 99.55\% for an IF$\rightarrow$XGBoost
+supervised hybrid on all 57 features; we do not carry it forward, as
+flow-identity and temporal leakage inflate such splits and the supervised path
+has been removed. \textbf{Limitations.} Low recall on some UDP reflection
+families; the hybrid's raw FPR depends on triaging the \emph{Suspicious} tier;
+the live trace is modest (87 windows); retraining needs the CTU-13 CSVs, not
+redistributed with the artifact.
+
+\section{Conclusion}
+Aegis-IDS shows an unsupervised, explainable NIDS can be both accurate and
+actionable by fusing a calibrated IF$+$Autoencoder ensemble, a transparent
+sub-type rule engine, and a window-level aggregate detector into a three-tier
+verdict that records its own reasoning. The design closes the benchmark-to-live
+gap that sinks per-flow-only models and, on a real attack trace, reaches 100\%
+recall at 0.946 balanced accuracy---beating ML-only and rule-only baselines while
+explaining each alert.
+
+\begin{thebibliography}{1}
+\bibitem{iforest} F.~T. Liu, K.~M. Ting, and Z.-H. Zhou, ``Isolation Forest,''
+in \emph{Proc. IEEE ICDM}, 2008, pp.~413--422.
+\bibitem{shap} S.~M. Lundberg and S.-I. Lee, ``A Unified Approach to Interpreting
+Model Predictions,'' in \emph{Proc. NeurIPS}, 2017.
+\bibitem{cicddos} I.~Sharafaldin \emph{et al.}, ``Developing a Realistic
+Distributed Denial of Service Evaluation Dataset (CICDDoS2019),'' in
+\emph{Proc. IEEE ICCST}, 2019.
+\bibitem{ctu13} S.~Garc\'{i}a \emph{et al.}, ``An Empirical Comparison of Botnet
+Detection Methods,'' \emph{Computers \& Security}, vol.~45, pp.~100--123, 2014.
+\bibitem{nslkdd} M.~Tavallaee \emph{et al.}, ``A Detailed Analysis of the KDD Cup
+99 Data Set,'' in \emph{Proc. IEEE CISDA}, 2009.
+\bibitem{survey} V.~Chandola, A.~Banerjee, and V.~Kumar, ``Anomaly Detection: A
+Survey,'' \emph{ACM Computing Surveys}, vol.~41, no.~3, 2009.
+\end{thebibliography}
+
+\end{document}
