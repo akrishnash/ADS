@@ -16,6 +16,22 @@ import anomaly_detector
 import ddos_classifier
 import shap_explainer
 import database
+import flow_aggregator
+import aggregate_detector
+
+# Sub-window size the aggregate volumetric model was trained on. The live
+# sliding window (30s) is diced into these before aggregation so the model's
+# rate/cardinality features keep their trained meaning.
+AGG_SUBWINDOW_SEC = 5
+# A (victim, protocol) must flag in at least this many sub-windows before a
+# volumetric alert is raised - suppresses single-window benign spikes.
+AGG_CONFIRM_WINDOWS = 2
+# A confirmed volumetric campaign must peak at this many distinct sources. A
+# distributed flood is many-source by definition; measured on this network,
+# benign windows top out near 40 sources while the floods carry 800-1100, so a
+# floor here removes benign false alarms without missing real attacks. (Single-
+# source high-volume floods are still caught by the per-flow pipeline.)
+AGG_MIN_SOURCES = 100
 
 def resolve_interface_name(target_iface: Optional[str]) -> Optional[str]:
     if not target_iface:
@@ -381,6 +397,90 @@ class PacketCaptureManager:
                 import traceback
                 traceback.print_exc()
 
+    def _detect_volumetric_ddos(self, active_packets):
+        """
+        Volumetric-DDoS track: aggregates the live window into 5s (victim,
+        protocol) records and scores them with the benign-trained aggregate
+        model (ML) plus the Stage 2 rule engine. Runs ALONGSIDE the per-flow
+        pipeline - the per-flow path still handles session-shaped attacks that a
+        window aggregate would miss.
+
+        Returns a list of confirmed campaign dicts (each a distinct volumetric
+        attack on one victim/protocol). Empty if the aggregate model isn't
+        trained yet, so live behaviour is unchanged until train_aggregate.py runs.
+        """
+        if not aggregate_detector.is_available():
+            return []
+        try:
+            protected = database.get_setting("protected_ip", "").strip()
+        except Exception:
+            protected = ""
+        victim_ips = [protected] if protected else None
+
+        df = flow_aggregator.aggregate_packets(
+            active_packets, window_sec=AGG_SUBWINDOW_SEC, victim_ips=victim_ips)
+        if df.empty:
+            return []
+        scoped = df[df["scope"] == "victim_proto"].copy()
+        if scoped.empty:
+            return []
+
+        det = aggregate_detector.score_records(scoped)
+        scoped["ml_anom"] = det["is_anomaly"]
+        scoped["ml_conf"] = det["confidence"]
+
+        # Group flagged sub-windows by (victim, protocol); confirm only those
+        # seen in >= AGG_CONFIRM_WINDOWS sub-windows.
+        groups = {}
+        for rec in scoped.to_dict("records"):
+            verdict = ddos_classifier.classify_flow(rec)
+            rule_anom = (verdict["attack_type"] not in ("Normal", "Unknown Anomaly")
+                         and verdict["confidence"] >= 0.4)
+            if not (rec["ml_anom"] or rule_anom):
+                continue
+            key = (rec["victim_ip"], rec["protocol"])
+            g = groups.setdefault(key, {"windows": 0, "peers": 0, "pkts": 0,
+                                        "verdicts": {}, "rule_conf": 0.0, "ml_conf": 0.0})
+            g["windows"] += 1
+            g["peers"] = max(g["peers"], int(rec.get("unique_peers", 0)))
+            g["pkts"] += int(rec.get("total_pkts", 0))
+            g["ml_conf"] = max(g["ml_conf"], float(rec.get("ml_conf", 0.0)))
+            if rule_anom:
+                g["rule_conf"] = max(g["rule_conf"], float(verdict["confidence"]))
+            name = (verdict["attack_type"] if rule_anom else "Volumetric Flood")
+            g["verdicts"][name] = g["verdicts"].get(name, 0) + 1
+
+        campaigns = []
+        for (victim, proto), g in groups.items():
+            if g["windows"] < AGG_CONFIRM_WINDOWS or g["peers"] < AGG_MIN_SOURCES:
+                continue
+            attack_type = max(g["verdicts"].items(), key=lambda kv: kv[1])[0]
+            severity = "Critical" if (g["peers"] > 200 or g["pkts"] > 2000) else "High"
+            # Confidence reflects the strongest signal: the rule verdict, the ML
+            # anomaly strength, and how far the source count exceeds the floor.
+            # A flood with hundreds-plus distinct sources is near-certain, so the
+            # source factor alone floors confidence high regardless of which head
+            # fired (avoids a 1109-source flood reading as 40%).
+            source_conf = min(0.99, 0.6 + 0.39 * min(1.0, g["peers"] / 500.0))
+            confidence = min(0.99, max(g["rule_conf"], g["ml_conf"], source_conf))
+            campaigns.append({
+                "id": f"agg-{victim}-{proto}",
+                "src_ip": f"{g['peers']} sources",
+                "dst_ip": victim,
+                "dst_port": 0,   # victim_proto aggregates all ports; 0 = "any"
+                "attack_type": attack_type,
+                "severity": severity,
+                "total_pkts": g["pkts"],
+                "num_sources": g["peers"],
+                "windows_flagged": g["windows"],
+                "confidence": round(confidence, 2),
+                "detector": "volumetric-aggregate",
+            })
+        if campaigns:
+            names = ", ".join(f"{c['attack_type']}({c['num_sources']} src)" for c in campaigns)
+            database.add_log("WARNING", f"Volumetric DDoS detected: {names}")
+        return campaigns
+
     def perform_inference(self):
         curr_time = time.time()
         window_start = curr_time - self.sliding_window_sec
@@ -559,6 +659,10 @@ class PacketCaptureManager:
                 "shap_explanation": shap_contrib
             })
 
+        # Volumetric-DDoS track: window-level aggregate model (catches spoofed
+        # floods the per-flow path cannot - see flow_aggregator/aggregate_detector).
+        volumetric_campaigns = self._detect_volumetric_ddos(active_packets)
+
         # Aggregate anomalies into campaigns (distributed attacks, port scans)
         # and apply cross-flow label refinements before persisting/reporting
         campaigns, refinements = ddos_classifier.aggregate_campaigns(campaign_inputs)
@@ -572,6 +676,41 @@ class PacketCaptureManager:
         for a in alerts:
             if a["prediction"] == 1:
                 attacks_count[a["attack_type"]] = attacks_count.get(a["attack_type"], 0) + 1
+
+        # Merge volumetric-DDoS campaigns into the reported campaign list, the
+        # subtype chart, AND the alert feed. These are window-level (not per-flow):
+        # a spoofed flood is thousands of 1-packet flows that each look Normal to
+        # the per-flow path, so without surfacing the campaign here the attack is
+        # invisible in the live alert console.
+        for c in volumetric_campaigns:
+            campaigns.append(c)
+            attacks_count[c["attack_type"]] = attacks_count.get(c["attack_type"], 0) + 1
+            attack_count += 1
+            alerts.append({
+                "id": c["id"],
+                "timestamp": datetime_string(curr_time),
+                "src_ip": c["src_ip"],            # e.g. "1104 sources"
+                "dst_ip": c["dst_ip"],
+                "protocol": "TCP" if "SYN" in c["attack_type"] or "ACK" in c["attack_type"]
+                            or "HTTP" in c["attack_type"] else "-",
+                "dst_port": c["dst_port"],
+                "prediction": 1,
+                "confidence": round(c["confidence"] * 100, 2),
+                "attack_type": c["attack_type"],
+                "severity": c["severity"],
+                "if_score": 0.0,
+                "ensemble_score": c["confidence"],
+                "shap_explanation": [],
+                "explanation_text": (
+                    f"Volumetric DDoS: {c['num_sources']} distinct sources hit "
+                    f"{c['dst_ip']} across {c['windows_flagged']} windows "
+                    f"({c['total_pkts']} pkts). Detected by the window-level "
+                    f"aggregate model - individual flows appear benign."),
+                "flow_details": {"num_sources": c["num_sources"],
+                                 "windows_flagged": c["windows_flagged"],
+                                 "total_pkts": c["total_pkts"]},
+                "detector": "volumetric-aggregate",
+            })
 
         # Batch insert predictions
         database.add_predictions_batch(db_predictions)
