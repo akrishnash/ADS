@@ -20,25 +20,33 @@ import database
 def resolve_interface_name(target_iface: Optional[str]) -> Optional[str]:
     if not target_iface:
         return None
+    # Trim stray whitespace and trailing punctuation (e.g. a pasted " Ethernet 5:"
+    # label). Without this, a trailing ":" survives normalization and the name
+    # never matches, silently dropping the sniffer into simulation mode.
+    target_iface = target_iface.strip().strip(":").strip()
+    if not target_iface:
+        return None
     try:
         from scapy.all import IFACES
         # 1. Exact match by key
         if target_iface in IFACES:
             return target_iface
-        
+
         # 2. Case-insensitive / normalized name match or description match
-        clean_target = target_iface.lower().replace("-", "").replace(" ", "").replace("_", "")
+        def _norm(s):
+            return (s or "").lower().replace("-", "").replace(" ", "").replace("_", "").replace(":", "")
+        clean_target = _norm(target_iface)
         # First try exact match after cleaning names
         for key, iface in IFACES.items():
-            name_clean = iface.name.lower().replace("-", "").replace(" ", "").replace("_", "")
-            desc_clean = (iface.description or "").lower().replace("-", "").replace(" ", "").replace("_", "")
+            name_clean = _norm(iface.name)
+            desc_clean = _norm(iface.description)
             if clean_target == name_clean or clean_target == desc_clean:
                 return key
-                
+
         # Then try substring match
         for key, iface in IFACES.items():
-            name_clean = iface.name.lower().replace("-", "").replace(" ", "").replace("_", "")
-            desc_clean = (iface.description or "").lower().replace("-", "").replace(" ", "").replace("_", "")
+            name_clean = _norm(iface.name)
+            desc_clean = _norm(iface.description)
             if clean_target in name_clean or clean_target in desc_clean:
                 return key
     except Exception:
@@ -464,36 +472,55 @@ class PacketCaptureManager:
             rule_input["src_port"] = df_canonical.iloc[i].get("src_port", 0)
             rule_input["dst_port"] = dst_port
             threat_verdict = ddos_classifier.classify_flow(rule_input)
-            
-            rule_is_attack = threat_verdict["attack_type"] not in ["Normal", "Unknown Anomaly"] and threat_verdict["confidence"] >= 0.4
-            is_anomaly = bool(is_anomaly_array[i]) or rule_is_attack
-            
-            if not is_anomaly:
+
+            # ── Hybrid fusion ────────────────────────────────────────────────
+            # Combine the unsupervised ML ensemble probability with the signature
+            # rule engine into a single transparent 3-tier verdict
+            # (normal / suspicious / attack). The ML-only ensemble score is kept
+            # as ml_prob so the UI can show WHY the fused verdict was reached.
+            ml_prob = prob
+            fused = ddos_classifier.fuse_ml_and_rule(ml_prob, threat_verdict, conf_thresh=conf_thresh)
+            tier = fused["tier"]
+            threat_type = fused["attack_type"]
+            severity = fused["severity"]
+            # Report the fused score as the anomaly probability (>= the raw ML score)
+            prob = max(ml_prob, float(fused["score"]))
+            is_attack = tier == ddos_classifier.TIER_ATTACK
+            is_suspicious = tier == ddos_classifier.TIER_SUSPICIOUS
+            is_anomaly = tier != ddos_classifier.TIER_NORMAL
+
+            if tier == ddos_classifier.TIER_NORMAL:
                 normal_count += 1
-                threat_type = "Normal"
-                severity = "Low"
                 shap_contrib = []
                 explanation_text = "Traffic flow matched the benign baseline signature. No threat detected."
             else:
-                attack_count += 1
-                threat_type = threat_verdict["attack_type"]
-                severity = threat_verdict["severity"]
-                if rule_is_attack and prob < 0.5:
-                    prob = max(prob, float(threat_verdict["confidence"]))
-                
-                shap_contrib, explanation_text = shap_results.get(i, ([], "Threat signature detected."))
+                if is_attack:
+                    attack_count += 1
+                else:
+                    suspicious_count += 1
+
+                shap_contrib, _default_expl = shap_results.get(i, ([], ""))
+                # Lead with the fusion reasoning for transparency, then append
+                # SHAP narrative and signature evidence when present.
+                explanation_text = f"[{fused['source']}] {fused['reason']}."
+                if _default_expl:
+                    explanation_text += " " + _default_expl
                 if threat_verdict["evidence"]:
                     explanation_text += " Signature evidence: " + "; ".join(threat_verdict["evidence"]) + "."
-                campaign_inputs.append({
-                    "id": i,
-                    "src_ip": src_ip,
-                    "dst_ip": dst_ip,
-                    "dst_port": dst_port,
-                    "attack_type": threat_type,
-                    "severity": severity,
-                    "total_pkts": flow_info.get("total_pkts", 0)
-                })
-                
+
+                # Only confirmed attacks feed campaign aggregation; suspicious
+                # (ML-only, no signature) flows are reported but not escalated.
+                if is_attack:
+                    campaign_inputs.append({
+                        "id": i,
+                        "src_ip": src_ip,
+                        "dst_ip": dst_ip,
+                        "dst_port": dst_port,
+                        "attack_type": threat_type,
+                        "severity": severity,
+                        "total_pkts": flow_info.get("total_pkts", 0)
+                    })
+
             alert_item = {
                 "id": i,
                 "timestamp": datetime_string(curr_time),
@@ -502,9 +529,14 @@ class PacketCaptureManager:
                 "protocol": proto,
                 "dst_port": dst_port,
                 "prediction": 1 if is_anomaly else 0,
+                "tier": tier,
                 "confidence": round(prob * 100, 2) if is_anomaly else round((1 - prob) * 100, 2),
                 "attack_type": threat_type,
                 "severity": severity,
+                "fusion_source": fused["source"],
+                "ml_score": round(ml_prob, 4),
+                "rule_attack_type": threat_verdict["attack_type"],
+                "rule_confidence": round(float(threat_verdict["confidence"]), 4),
                 "if_score": round(if_score, 4),
                 "ensemble_score": round(prob, 4),
                 "shap_explanation": shap_contrib,
@@ -550,8 +582,11 @@ class PacketCaptureManager:
         avg_ensemble_score = total_ensemble_score / total_flows if total_flows > 0 else 0.0
         avg_if_score = total_if_score / total_flows if total_flows > 0 else 0.0
         
-        # Sort alerts by confidence score descending
-        alerts = sorted(alerts, key=lambda x: x["confidence"], reverse=True)
+        # Attacks first, then by confidence. Sorting by confidence alone buries
+        # real attacks: a benign flow reports its confidence as "how sure we are
+        # it's normal" (~100%), so an attack at ~100% sorts level with the crowd
+        # of benign flows instead of surfacing at the top of the window.
+        alerts = sorted(alerts, key=lambda x: (x["prediction"], x["confidence"]), reverse=True)
         
         # Build snapshot charts data
         timestamp_label = datetime_time_string(curr_time)
@@ -561,7 +596,7 @@ class PacketCaptureManager:
             "total_packets": total_packets,
             "total_flows": total_flows,
             "normal_flows": normal_count,
-            "suspicious_flows": suspicious_count, # placeholder or calculated separately
+            "suspicious_flows": suspicious_count, # ML-only anomalies with no signature match
             "attack_flows": attack_count,
             "detection_rate": round(detection_rate, 2),
             "avg_confidence": round(avg_ensemble_score * 100, 2),

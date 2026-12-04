@@ -309,6 +309,15 @@ def extract_features(df_canonical: pd.DataFrame) -> pd.DataFrame:
     df_feats["syn_flag"] = pd.to_numeric(df_canonical["syn_count"], errors="coerce").fillna(0.0)
     df_feats["rst_flag"] = pd.to_numeric(df_canonical["rst_count"], errors="coerce").fillna(0.0)
     df_feats["fin_flag"] = pd.to_numeric(df_canonical["fin_count"], errors="coerce").fillna(0.0)
+    # ack_count is carried in the canonical frame but was historically dropped here,
+    # so the rule engine always saw ack=0. That silently disabled the HTTP-flood rule
+    # (which requires ack>0) and made SYN-flood's "ack <= syn*0.5" test trivially true.
+    # It is not one of the 10 ML features (those are scaled separately in
+    # preprocess_dataset), so restoring it only enriches the rule-engine input.
+    if "ack_count" in df_canonical.columns:
+        df_feats["ack_flag"] = pd.to_numeric(df_canonical["ack_count"], errors="coerce").fillna(0.0)
+    else:
+        df_feats["ack_flag"] = 0.0
     df_feats["flow_duration_s"] = pd.to_numeric(df_canonical["duration"], errors="coerce").fillna(0.0).clip(lower=0)
     df_feats["pkt_len_mean"] = pd.to_numeric(df_canonical["avg_packet_size"], errors="coerce").fillna(0.0).clip(lower=0)
     

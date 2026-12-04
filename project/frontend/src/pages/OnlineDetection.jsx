@@ -1,8 +1,48 @@
 import React, { useState, useEffect } from 'react';
-import { Play, Square, Activity, ShieldAlert, Cpu, Terminal, RefreshCw, Layers, Shield, Eye, HelpCircle } from 'lucide-react';
+import { Play, Square, Activity, ShieldAlert, Cpu, Terminal, RefreshCw, Layers, Shield, Eye, HelpCircle, AlertTriangle, Brain, FileSearch } from 'lucide-react';
 import { startOnline, stopOnline, getOnlineStatus, getLogs, getInterfaces } from '../services/api';
 import ConsoleLogs from '../components/ConsoleLogs';
 import ShapDetails from '../components/ShapDetails';
+
+// Visual style per hybrid-fusion verdict tier (normal / suspicious / attack).
+const TIER_STYLES = {
+  attack:     { border: 'border-cyber-red/50',    bg: 'bg-cyber-red/5',    text: 'text-cyber-red',    label: 'ATTACK' },
+  suspicious: { border: 'border-cyber-yellow/50', bg: 'bg-cyber-yellow/5', text: 'text-cyber-yellow', label: 'SUSPICIOUS' },
+  normal:     { border: 'border-cyber-border',    bg: 'bg-cyber-dark/40',  text: 'text-cyber-green',  label: 'NORMAL' },
+};
+
+function tierOf(alert) {
+  if (alert.tier) return alert.tier;
+  // Back-compat for snapshots produced before the 3-tier fusion verdict
+  return alert.prediction === 1 ? 'attack' : 'normal';
+}
+
+const SEVERITY_STYLES = {
+  Critical: 'bg-cyber-red/20 text-cyber-red border-cyber-red/40',
+  High:     'bg-orange-500/20 text-orange-300 border-orange-500/40',
+  Medium:   'bg-cyber-yellow/20 text-cyber-yellow border-cyber-yellow/40',
+  Low:      'bg-cyber-green/15 text-cyber-green border-cyber-green/30',
+};
+
+// How the verdict was reached: ML ensemble, signature rule, or both agreeing.
+const SOURCE_LABELS = {
+  'ml+rule': { label: 'ML + RULE', cls: 'bg-cyber-red/15 text-cyber-red border-cyber-red/40' },
+  'rule':    { label: 'RULE', cls: 'bg-cyber-cyan/15 text-cyber-cyan border-cyber-cyan/40' },
+  'ml':      { label: 'ML', cls: 'bg-purple-500/15 text-purple-300 border-purple-500/40' },
+  'none':    { label: '—', cls: 'bg-gray-700/30 text-gray-400 border-gray-600/40' },
+};
+
+const randomChoice = (arr) => arr[Math.floor(Math.random() * arr.length)];
+
+function MetricTile({ label, value, accent, sub }) {
+  return (
+    <div className="bg-cyber-dark/50 border border-cyber-border rounded-xl px-3 py-2.5 text-center">
+      <div className={`text-xl font-bold font-mono ${accent}`}>{value}</div>
+      <div className="text-[9px] text-gray-500 uppercase tracking-wider mt-0.5">{label}</div>
+      {sub != null && <div className="text-[9px] text-gray-600 mt-0.5">{sub}</div>}
+    </div>
+  );
+}
 
 export default function OnlineDetection({ addToast, systemStatus, setSystemStatus, dashboardStats, latestAlerts, fetchDashboard }) {
   const [option, setOption] = useState(1);
@@ -137,7 +177,7 @@ export default function OnlineDetection({ addToast, systemStatus, setSystemStatu
         src_ip: randomIp(),
         dst_ip: "192.168.1.10",
         src_port: Math.floor(Math.random() * 64512) + 1024,
-        dst_port: random.choice([80, 443, 22, 21]),
+        dst_port: randomChoice([80, 443, 22, 21]),
         protocol: "TCP",
         length: Math.floor(Math.random() * 1400) + 64,
         syn_flag: Math.random() > 0.85 ? 1 : 0,
@@ -162,9 +202,13 @@ export default function OnlineDetection({ addToast, systemStatus, setSystemStatu
     }
   }
 
-  const random = {
-    choice: (arr) => arr[Math.floor(Math.random() * arr.length)]
-  };
+  // Live verdict tallies for the metric tiles (from the latest sliding-window snapshot)
+  const attackCount = dashboardStats.attack_flows ?? 0;
+  const suspiciousCount = dashboardStats.suspicious_flows ?? 0;
+  const normalCount = dashboardStats.normal_flows ?? 0;
+  const totalFlows = dashboardStats.total_flows ?? 0;
+  const detectionRate = dashboardStats.detection_rate ?? 0;
+  const avgConfidence = dashboardStats.avg_confidence ?? 0;
 
   return (
     <div className="space-y-6">
@@ -363,6 +407,30 @@ export default function OnlineDetection({ addToast, systemStatus, setSystemStatu
 
         {/* Live Sniffer Alert logs & system diagnostic terminal */}
         <div className="lg:col-span-2 space-y-6">
+          {/* Live verdict metrics for the current sliding window */}
+          <div className="bg-cyber-card border border-cyber-border rounded-2xl p-5 shadow-xl">
+            <div className="flex items-center justify-between border-b border-cyber-border pb-3 mb-4">
+              <h3 className="text-sm font-bold font-mono text-white flex items-center space-x-2">
+                <Activity className="w-4 h-4 text-cyber-cyan" />
+                <span>HYBRID DETECTOR — WINDOW VERDICT</span>
+              </h3>
+              <span className="text-[10px] font-mono text-gray-500">ML ensemble + signature rules</span>
+            </div>
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+              <MetricTile label="Flows" value={totalFlows} accent="text-white" />
+              <MetricTile label="Attacks" value={attackCount} accent="text-cyber-red" />
+              <MetricTile label="Suspicious" value={suspiciousCount} accent="text-cyber-yellow" />
+              <MetricTile label="Normal" value={normalCount} accent="text-cyber-green" />
+              <MetricTile label="Detect Rate" value={`${detectionRate}%`} accent="text-cyber-cyan" />
+              <MetricTile label="Avg Conf" value={`${avgConfidence}%`} accent="text-purple-300" />
+            </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-3 text-[10px] font-mono text-gray-500">
+              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-cyber-red inline-block" />Attack — rule signature (optionally ML-confirmed)</span>
+              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-cyber-yellow inline-block" />Suspicious — ML anomaly, no signature</span>
+              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-cyber-green inline-block" />Normal</span>
+            </div>
+          </div>
+
           {/* Active alerts log */}
           <div className="bg-cyber-card border border-cyber-border rounded-2xl p-5 shadow-xl space-y-4">
             <div className="flex justify-between items-center border-b border-cyber-border pb-3">
@@ -388,16 +456,29 @@ export default function OnlineDetection({ addToast, systemStatus, setSystemStatu
                   <span>No security intrusions identified in this sliding window. Target is safe.</span>
                 </div>
               ) : (
-                latestAlerts.map((alert) => (
-                  <div key={alert.id} className="border border-cyber-border rounded-xl bg-cyber-dark/40 overflow-hidden">
-                    <div className="p-3.5 flex items-center justify-between text-xs font-mono">
-                      <div className="flex items-center space-x-2">
-                        <span className="text-gray-500">[{alert.timestamp.split(' ')[1]}]</span>
-                        <span className="text-cyber-red font-bold uppercase">[{alert.attack_type}]</span>
-                        <span className="text-gray-300 font-semibold">{alert.src_ip} ➔ {alert.dst_ip}:{alert.dst_port}</span>
+                latestAlerts.map((alert) => {
+                  const tier = tierOf(alert);
+                  const style = TIER_STYLES[tier] || TIER_STYLES.normal;
+                  const sev = SEVERITY_STYLES[alert.severity] || SEVERITY_STYLES.Low;
+                  const source = SOURCE_LABELS[alert.fusion_source] || null;
+                  const TierIcon = tier === 'attack' ? ShieldAlert : tier === 'suspicious' ? AlertTriangle : Shield;
+                  return (
+                  <div key={alert.id} className={`border rounded-xl overflow-hidden ${style.border} ${style.bg}`}>
+                    <div className="p-3.5 flex items-center justify-between text-xs font-mono gap-3">
+                      <div className="flex items-center space-x-2 min-w-0">
+                        <TierIcon className={`w-3.5 h-3.5 shrink-0 ${style.text}`} />
+                        <span className="text-gray-500 shrink-0">[{alert.timestamp.split(' ')[1]}]</span>
+                        <span className={`font-bold uppercase shrink-0 ${style.text}`}>[{alert.attack_type}]</span>
+                        <span className="text-gray-300 font-semibold truncate">{alert.src_ip} ➔ {alert.dst_ip}:{alert.dst_port}</span>
                       </div>
-                      <div className="flex items-center space-x-3">
-                        <span className="text-cyber-red font-bold">CONFID: {alert.confidence}%</span>
+                      <div className="flex items-center space-x-2 shrink-0">
+                        {alert.severity && tier !== 'normal' && (
+                          <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold uppercase ${sev}`}>{alert.severity}</span>
+                        )}
+                        {source && tier !== 'normal' && (
+                          <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${source.cls}`} title="Verdict source">{source.label}</span>
+                        )}
+                        <span className={`font-bold ${style.text}`}>{alert.confidence}%</span>
                         <button
                           onClick={() => setSelectedAlert(alert)}
                           className="p-1 bg-cyber-cyan/15 hover:bg-cyber-cyan text-cyber-cyan hover:text-cyber-dark border border-cyber-cyan/35 hover:border-cyber-cyan rounded transition duration-200 cursor-pointer"
@@ -408,7 +489,8 @@ export default function OnlineDetection({ addToast, systemStatus, setSystemStatu
                       </div>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
@@ -455,6 +537,29 @@ export default function OnlineDetection({ addToast, systemStatus, setSystemStatu
                 <div>
                   <div className="text-[10px] text-gray-500">ISOLATION FOREST SCORE</div>
                   <div className="text-sm font-bold text-cyber-yellow">{selectedAlert.if_score}</div>
+                </div>
+              </div>
+
+              {/* Hybrid fusion breakdown: how ML and the rule engine combined */}
+              <div className="bg-cyber-dark/40 border border-cyber-border p-4 rounded-xl font-mono">
+                <h5 className="text-[11px] font-bold text-white uppercase border-b border-cyber-border pb-1 mb-3 flex items-center space-x-2">
+                  <Layers className="w-3.5 h-3.5 text-cyber-cyan" />
+                  <span>Hybrid Fusion Breakdown</span>
+                </h5>
+                <div className="grid grid-cols-3 gap-3 text-center text-xs">
+                  <div>
+                    <div className="flex items-center justify-center gap-1 text-[10px] text-gray-500"><Brain className="w-3 h-3 text-purple-300" />ML SCORE</div>
+                    <div className="text-sm font-bold text-purple-300">{selectedAlert.ml_score != null ? selectedAlert.ml_score : '—'}</div>
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-center gap-1 text-[10px] text-gray-500"><FileSearch className="w-3 h-3 text-cyber-cyan" />RULE VERDICT</div>
+                    <div className="text-[11px] font-bold text-cyber-cyan truncate" title={selectedAlert.rule_attack_type}>{selectedAlert.rule_attack_type || '—'}</div>
+                    <div className="text-[9px] text-gray-500">conf {selectedAlert.rule_confidence != null ? selectedAlert.rule_confidence : '—'}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-gray-500">SOURCE</div>
+                    <div className="text-sm font-bold text-white">{(SOURCE_LABELS[selectedAlert.fusion_source] || {}).label || '—'}</div>
+                  </div>
                 </div>
               </div>
 

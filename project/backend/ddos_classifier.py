@@ -29,6 +29,17 @@ BRUTE_FORCE_PORTS = {21: "FTP", 22: "SSH", 23: "Telnet", 445: "SMB", 3389: "RDP"
 DISTRIBUTED_MIN_SOURCES = 10
 PORT_SCAN_MIN_PORTS = 15
 
+# Rate-based flood rules (UDP/ICMP/HTTP/Volumetric/Amplification) must not fire on
+# the pps/bps ARTIFACT that short flows produce: feature_extractor clamps a single
+# or instantaneous flow's duration to 1e-4 s, so a 1-packet flow reports ~10000
+# pkts/s and a similarly inflated byte rate. The bulk of live LAN traffic (DNS,
+# mDNS/LLMNR, stray ACKs, connection SYNs) is 1-3 packet flows, so without a volume
+# floor every one of them is mislabeled a flood. A genuine flood carries sustained
+# volume, so we only trust a high pps/bps when the flow has enough packets that the
+# rate is physically meaningful. Absolute high-packet-count triggers (pkts > N) are
+# unaffected and still fire on real floods regardless of duration.
+MIN_FLOOD_PKTS = 15
+
 
 def _normalize_protocol(proto) -> str:
     p = str(proto).strip().upper()
@@ -87,6 +98,10 @@ def classify_flow(flow: dict) -> dict:
     # flow_generator assigns fwd/bwd by sorted IP order, not true client->server,
     # so flood "one-way" tests must not assume traffic lands in the bwd bucket.
     oneway = max(fwd_bytes, bwd_bytes) / total_bytes if total_bytes > 0 else 1.0
+    # A pps/bps reading is only physically meaningful once the flow carries real
+    # volume; below the floor the rate is a duration-clamp artifact (see the note
+    # on MIN_FLOOD_PKTS), so rate-triggered flood rules must ignore it.
+    rate_trustworthy = pkts >= MIN_FLOOD_PKTS
 
     def verdict(attack_type, severity, confidence, evidence):
         return {
@@ -117,7 +132,7 @@ def classify_flow(flow: dict) -> dict:
 
     # ── Amplification / Reflection (abused UDP service + oversized replies) ──
     amp_service = AMPLIFICATION_PORTS.get(src_port) or AMPLIFICATION_PORTS.get(dst_port)
-    if proto == "UDP" and amp_service and mean_len > 400 and (pps > 10 or bps > 100000):
+    if proto == "UDP" and amp_service and mean_len > 400 and rate_trustworthy and (pps > 10 or bps > 100000):
         evidence = [
             f"{amp_service} service port with oversized packets (mean {mean_len:.0f} B)",
             f"traffic rate {bps:.0f} B/s"
@@ -138,7 +153,7 @@ def classify_flow(flow: dict) -> dict:
     ports_unknown = src_port == 0 and dst_port == 0
     slow_reflected = oneway >= 0.95 and pkts >= 3
     if proto == "UDP" and ports_unknown and mean_len > 400 and oneway > 0.8 and \
-            (pps > 10 or bps > 100000 or slow_reflected):
+            ((rate_trustworthy and (pps > 10 or bps > 100000)) or slow_reflected):
         evidence = [
             f"oversized UDP packets (mean {mean_len:.0f} B) in one-way traffic (reflection signature)",
             f"traffic rate {bps:.0f} B/s",
@@ -148,7 +163,7 @@ def classify_flow(flow: dict) -> dict:
         return verdict("Amplification Attack (unknown service)", severity, 0.7, evidence)
 
     # ── UDP Flood (high-rate, one-directional UDP) ──
-    if proto == "UDP" and (pps > 50 or pkts > 100) and oneway > 0.8:
+    if proto == "UDP" and ((pps > 50 and rate_trustworthy) or pkts > 100) and oneway > 0.8:
         evidence = [
             f"high-rate UDP ({pps:.0f} pkts/s, {int(pkts)} pkts)",
             "little to no return traffic"
@@ -157,7 +172,7 @@ def classify_flow(flow: dict) -> dict:
         return verdict("UDP Flood", severity, 0.8 if pps > 200 else 0.7, evidence)
 
     # ── ICMP Flood ──
-    if proto == "ICMP" and (pps > 20 or pkts > 50):
+    if proto == "ICMP" and ((pps > 20 and rate_trustworthy) or pkts > 50):
         evidence = [f"high-rate ICMP ({pps:.0f} pkts/s, {int(pkts)} pkts)"]
         severity = "Critical" if pps > 200 else "High"
         return verdict("ICMP Flood", severity, 0.8, evidence)
@@ -171,13 +186,32 @@ def classify_flow(flow: dict) -> dict:
         return verdict("Slowloris (Slow HTTP)", "High", 0.75, evidence)
 
     # ── HTTP Flood (established web connections at abnormal request rates) ──
-    if proto == "TCP" and dst_port in WEB_PORTS and ack > 0 and (pps > 20 or pkts > 200) and mean_len < 400:
+    if proto == "TCP" and dst_port in WEB_PORTS and ack > 0 and ((pps > 20 and rate_trustworthy) or pkts > 200) and mean_len < 400:
         evidence = [
             f"established web traffic at {pps:.0f} pkts/s ({int(pkts)} pkts)",
             f"small request-sized packets (mean {mean_len:.0f} B)"
         ]
         severity = "Critical" if pps > 200 else "High"
         return verdict("HTTP Flood", severity, 0.7, evidence)
+
+    # ── ACK Flood (flood of bare ACKs: ack-dominant, not half-open) ──
+    # Distinct from SYN flood (SYN-dominant half-open) and HTTP flood (established
+    # web traffic, handled above for web ports). Attack tools blast ACKs to
+    # exhaust stateful-firewall / conntrack tables; the signature is ack >> syn
+    # with little return traffic. Placed after HTTP flood so web-port ACK storms
+    # keep their more specific "HTTP Flood" label.
+    ack_dominant = ack >= 3 and syn <= max(1.0, ack * 0.2) and ack >= pkts * 0.5
+    if proto == "TCP" and ack_dominant and oneway > 0.7 and ((pps > 50 and rate_trustworthy) or pkts > 100):
+        evidence = [
+            f"ACK-dominant flow ({int(ack)} ACK / {int(pkts)} pkts, only {int(syn)} SYN)",
+            "little to no return traffic"
+        ]
+        conf = 0.65
+        if pps > 50 and rate_trustworthy:
+            evidence.append(f"sustained rate ({pps:.0f} pkts/s)")
+            conf += 0.1
+        severity = "Critical" if (pps > 500 or pkts > 1000) else "High"
+        return verdict("ACK Flood", severity, conf, evidence)
 
     # ── Brute Force (repeated small exchanges against an auth service) ──
     if proto == "TCP" and dst_port in BRUTE_FORCE_PORTS and pkts > 10 and mean_len < 200:
@@ -191,13 +225,89 @@ def classify_flow(flow: dict) -> dict:
         return verdict("Data Exfiltration", "High", 0.6, evidence)
 
     # ── Generic volumetric flood (protocol-agnostic rate anomaly) ──
-    if pps > 1000 or bps > 5000000:
+    if rate_trustworthy and (pps > 1000 or bps > 5000000):
         evidence = [f"volumetric traffic ({pps:.0f} pkts/s, {bps / 1e6:.1f} MB/s)"]
         return verdict("Volumetric Flood", "Critical", 0.7, evidence)
 
     # ── Fallback: anomalous, but no attack signature matched ──
     return verdict("Unknown Anomaly", "Medium", 0.4,
                    ["flow deviates from baseline but matches no known attack signature"])
+
+
+# ── Hybrid fusion: unsupervised ML ensemble + signature rule engine ───────────
+# Verdict tiers surfaced to the live detector and UI.
+TIER_NORMAL = "normal"
+TIER_SUSPICIOUS = "suspicious"
+TIER_ATTACK = "attack"
+
+# An ML anomaly this strong with no matching signature is escalated from
+# "suspicious" to a full (unknown) attack rather than held for review.
+ML_ESCALATE_PROB = 0.9
+
+
+def fuse_ml_and_rule(ml_prob: float, rule_verdict: dict,
+                     conf_thresh: float = 0.5, rule_min_conf: float = 0.4) -> dict:
+    """
+    Combines the unsupervised ML ensemble probability with the signature rule
+    engine into a single transparent verdict.
+
+    Returns {tier, score, attack_type, severity, source, reason}, where `tier`
+    is one of TIER_NORMAL / TIER_SUSPICIOUS / TIER_ATTACK.
+
+    Policy (high-precision rules + high-recall ML; neither alone is trusted
+    blindly):
+      * Rule names a concrete attack (not Normal/Unknown Anomaly) at confidence
+        >= rule_min_conf  -> ATTACK. Signatures are specific, so a rule hit is
+        trusted even when ML is quiet; if ML also fires the two agree and the
+        fused score is boosted toward 1.0.
+      * ML fires (prob >= conf_thresh) with no rule match -> SUSPICIOUS: the flow
+        deviates from baseline but matches no known signature. A very strong ML
+        anomaly (>= ML_ESCALATE_PROB) escalates to ATTACK (Unknown Anomaly).
+      * Neither fires -> NORMAL.
+    """
+    try:
+        ml_prob = float(ml_prob)
+    except (TypeError, ValueError):
+        ml_prob = 0.0
+    if math.isnan(ml_prob) or math.isinf(ml_prob):
+        ml_prob = 0.0
+
+    rule_type = rule_verdict.get("attack_type", "Normal")
+    rule_conf = float(rule_verdict.get("confidence", 0.0) or 0.0)
+    rule_sev = rule_verdict.get("severity", "Low")
+    rule_hit = rule_type not in ("Normal", "Unknown Anomaly") and rule_conf >= rule_min_conf
+    ml_hit = ml_prob >= conf_thresh
+
+    if rule_hit:
+        if ml_hit:
+            score = min(0.99, max(ml_prob, rule_conf) + 0.1 * min(ml_prob, rule_conf))
+            source = "ml+rule"
+            reason = (f"signature '{rule_type}' (conf {rule_conf:.2f}) confirmed by "
+                      f"ML anomaly score {ml_prob:.2f}")
+        else:
+            score = rule_conf
+            source = "rule"
+            reason = (f"signature '{rule_type}' (conf {rule_conf:.2f}); "
+                      f"ML score {ml_prob:.2f} below threshold {conf_thresh:.2f}")
+        return {"tier": TIER_ATTACK, "score": round(score, 4),
+                "attack_type": rule_type, "severity": rule_sev,
+                "source": source, "reason": reason}
+
+    if ml_hit:
+        if ml_prob >= ML_ESCALATE_PROB:
+            return {"tier": TIER_ATTACK, "score": round(ml_prob, 4),
+                    "attack_type": "Unknown Anomaly", "severity": "High",
+                    "source": "ml",
+                    "reason": f"strong ML anomaly {ml_prob:.2f} with no matching signature"}
+        return {"tier": TIER_SUSPICIOUS, "score": round(ml_prob, 4),
+                "attack_type": "Suspicious Anomaly", "severity": "Medium",
+                "source": "ml",
+                "reason": f"ML anomaly {ml_prob:.2f} above threshold but no signature match"}
+
+    return {"tier": TIER_NORMAL, "score": round(ml_prob, 4),
+            "attack_type": "Normal", "severity": "Low",
+            "source": "none",
+            "reason": "matches benign baseline; no ML or signature trigger"}
 
 
 def _entropy(counter: Counter) -> float:
